@@ -129,6 +129,29 @@ All verified on a Laravel app (Vue 2 plus Livewire 3), @playwright/cli
   follow emailed links on the scheme they were generated for (signed URLs
   include the scheme in the signature).
 
+The next three were verified on a Laravel for Rust app (Inertia, React and
+Flux for React, which is built on Base UI), @playwright/cli 0.1.21,
+2026-12-16.
+
+- **`>> nth=N` after a `getByRole(...)` locator doesn't parse.**
+  `click "getByRole('link', { name: 'Sign off' }) >> nth=1"` fails with
+  "Unexpected token "" while parsing css selector """: the CLI treats the
+  string as CSS once `>>` appears. (`button:has-text('All') >> nth=0`, which
+  is CSS to start with, does parse.) Pick the element inside `run-code`:
+  `run-code "async page => { await page.getByRole('button', { name: 'Actions for X' }).first().click(); }"`
+  (`.nth(1)` works the same way).
+- **`getByLabel` on a Flux for React checkbox hits two elements.** Base UI
+  renders a visible `<span role="checkbox">` plus a hidden
+  `<input type="checkbox" aria-hidden="true">`, and both carry the label, so
+  `click "getByLabel('Only admins')"` fails with "strict mode violation ...
+  resolved to 2 elements". Use `getByRole('checkbox', { name: 'Only admins' })`,
+  which finds only the span. The error message suggests this too.
+- **`getByLabel` is a substring match, like `:has-text()`.**
+  `getByLabel('Academic year')` also matched a button labelled "Start a new
+  academic year", ending in another strict mode violation. Here it failed
+  safely; with a single match it would have clicked the wrong thing silently.
+  Pass `{ exact: true }` or use a snapshot ref.
+
 ## `run-code` is not a sandbox; `eval` is
 
 Matters whenever an agent's playwright-cli use is meant to be confined (e.g.
