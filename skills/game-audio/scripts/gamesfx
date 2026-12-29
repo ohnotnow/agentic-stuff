@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Make a sound effect or a piece of music for a game, on this Mac.
+
+  gamesfx 'retro 8-bit arcade laser, pew pew, two quick descending zaps' -o assets/pew.mp3
+  gamesfx --music 'the looping background music for a cosy rooftop level, warm square wave melody, 110 BPM' -o assets/rooftops.mp3
+
+It saves one sound, trimmed and levelled, and prints its path and length. The prompt is kept in sounds.csv beside it.
+
+Getting a good one:
+  - Describe the real sound you would record: what makes it, what happens to it, how it's recorded.
+    "a wool cloth rubbing across a wet window in two quick swishes, close mic" beats "scarf wiping steam".
+  - For music, say where you would hear it, then the instruments, mood and tempo.
+  - Not right? Change the words, or use --seed 2 for another go at the same ones.
+
+To choose between several takes on a page with players:
+  gamesfx 'a small glass gem being picked up, bright crystal chime' --takes 4
+  gamesfx assets/sounds.csv --takes 4        every sound in the file
+"""
+import argparse
+import array
+import csv
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import wave
+from pathlib import Path
+
+MODEL_FOLDERS = [Path("/Volumes/Models/audio-cpp"), Path.home() / "models/audio-cpp"]
+MODELS = {
+    ("small", "effect"): "Stable-Audio-3-Small-SFX-GGUF/stable-audio-3-small-sfx-f16.gguf",
+    ("small", "music"): "Stable-Audio-3-Small-Music-GGUF/stable-audio-3-small-music-f16.gguf",
+    ("medium", "effect"): "Stable-Audio-3-Medium-GGUF/stable-audio-3-medium-f16.gguf",
+    ("medium", "music"): "Stable-Audio-3-Medium-GGUF/stable-audio-3-medium-f16.gguf",
+}
+COLUMNS = ["name", "kind", "seconds", "model", "from", "change", "prompt"]
+
+
+def read_args():
+    parser = argparse.ArgumentParser(prog="gamesfx", description=__doc__, allow_abbrev=False,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("what", metavar="PROMPT or CSV", help="what to make, or a sounds.csv to make takes of")
+    parser.add_argument("-o", "--output", type=Path, metavar="FILE",
+                        help="where to save it: .wav, or .mp3 or .m4a with ffmpeg. Default: a .wav here, named from the prompt")
+    parser.add_argument("--music", action="store_true", help="make music, not a sound effect")
+    parser.add_argument("--seconds", type=float, help="default 2 for an effect, 30 for music")
+    parser.add_argument("--model", choices=["small", "medium"],
+                        help="default small for an effect, medium for music. Small music is odder, which suits eerie or broken things")
+    parser.add_argument("--from", dest="source", type=Path, metavar="WAV", help="redo this tune in the style of the prompt")
+    parser.add_argument("--change", type=float, help="with --from: 0.3 is hardly at all, 0.9 is a lot. Default 0.6")
+    parser.add_argument("--seed", type=int, default=1, help="another number gives another version (default 1)")
+    parser.add_argument("--takes", type=int, help="make this many and build a page to choose from. Default for a CSV: 4")
+    parser.add_argument("--takes-folder", type=Path, default=Path("takes"), metavar="FOLDER", help="default: takes")
+    parser.add_argument("--only", action="append", metavar="NAME", help="with a CSV: just this one. Can be used more than once")
+    parser.add_argument("--again", action="store_true", help="remake takes that already exist, after changing a prompt")
+    parser.add_argument("--models-folder", type=Path, metavar="FOLDER", help="if the models aren't in one of the usual places")
+    return parser.parse_args()
+
+
+def fill_in(row, folder):
+    """Check a row and add the defaults. Paths in it are relative to folder."""
+    where = f"'{row.get('name')}'"
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", row.get("name") or ""):
+        sys.exit(f"{where}: the name can only have letters, numbers, - and _")
+    if row.get("kind") not in ("effect", "music"):
+        sys.exit(f"{where}: kind has to be effect or music")
+    if not row.get("prompt"):
+        sys.exit(f"{where}: there is no prompt")
+    row["model"] = row.get("model") or ("small" if row["kind"] == "effect" or row.get("from") else "medium")
+    if row["model"] not in ("small", "medium"):
+        sys.exit(f"{where}: model has to be small or medium")
+    row["seconds"] = float(row.get("seconds") or (2 if row["kind"] == "effect" else 30))
+    if row.get("from"):
+        row["from"] = (folder / row["from"]).resolve()
+        if not row["from"].is_file():
+            sys.exit(f"{where}: can't find {row['from']}")
+    if "TrackType:" not in row["prompt"]:
+        row["prompt"] = f"TrackType: {'SFX' if row['kind'] == 'effect' else 'Music'}, {row['prompt']}"
+    return row
+
+
+def load_csv(path):
+    if not path.is_file():
+        return []
+    with open(path, encoding="utf-8-sig", newline="") as file:
+        reader = csv.DictReader(file)
+        if not {"name", "kind", "prompt"} <= set(reader.fieldnames or []):
+            sys.exit(f"{path} needs the columns name, kind and prompt")
+        return [{key: (value or "").strip() for key, value in row.items() if key} for row in reader]
+
+
+def remember(path, new):
+    """Add a row to sounds.csv, or replace the one with the same name."""
+    rows = load_csv(path)
+    names = [row["name"] for row in rows]
+    if new["name"] in names:
+        rows[names.index(new["name"])].update(new)
+    else:
+        rows.append(new)
+    columns = COLUMNS + sorted({key for row in rows for key in row} - set(COLUMNS))
+    with open(path, "w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, columns, restval="")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def find_model(args, row):
+    name = MODELS[row["model"], row["kind"]]
+    folders = [args.models_folder] if args.models_folder else MODEL_FOLDERS
+    for folder in folders:
+        if (folder / name).is_file():
+            return folder / name
+    sys.exit(f"Can't find {name}. Is the drive plugged in? Looked in: " + ", ".join(map(str, folders)))
+
+
+def request(row, seed):
+    options = {"duration_sec": str(row["seconds"]), "seed": str(seed)}
+    item = {"id": f"{row['name']}-{seed}", "text": row["prompt"], "options": options}
+    if row.get("from"):
+        item["audio"] = str(row["from"])
+        options.update(audio_input_kind="init_audio", init_noise_level=str(row.get("change") or "0.6"))
+    return item
+
+
+def read_wav(path):
+    with wave.open(str(path)) as file:
+        return array.array("h", file.readframes(file.getnframes())), file.getnchannels(), file.getframerate()
+
+
+def tidy(source, target, is_effect):
+    """Trim the quiet ends of an effect, then set the loudest point to 70%. Returns how many samples were clipped."""
+    samples, channels, rate = read_wav(source)
+    peak = max(map(abs, samples))
+    if peak == 0:
+        return None
+    clipped = sum(abs(sample) >= 32766 for sample in samples)
+    if is_effect:
+        first = next(i for i, sample in enumerate(samples) if abs(sample) > peak * 0.05) // channels
+        last = next(i for i in range(len(samples) - 1, -1, -1) if abs(samples[i]) > peak * 0.005) // channels
+        samples = samples[max(0, first - rate // 100) * channels:(last + rate // 20) * channels]
+    # Saved under another name first, so that stopping half way never leaves half a sound.
+    unfinished = target.with_name("unfinished.wav")
+    with wave.open(str(unfinished), "wb") as file:
+        file.setnchannels(channels)
+        file.setsampwidth(2)
+        file.setframerate(rate)
+        file.writeframes(array.array("h", (int(sample * 0.7 * 32767 / peak) for sample in samples)).tobytes())
+    unfinished.replace(target)
+    return clipped
+
+
+def generate(model, items, kinds, out):
+    """Make every item with the model loaded once. Returns {id: clipped samples}, with None for a silent one."""
+    with tempfile.TemporaryDirectory() as folder:
+        folder = Path(folder)
+        (folder / "requests.json").write_text(json.dumps({"requests": items}))
+        result = subprocess.run(
+            ["audiocpp_cli", "--task", "gen", "--family", "stable_audio", "--model", str(model), "--backend", "metal",
+             "--request-sequence", str(folder / "requests.json"), "--out-dir", str(folder / "raw")],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if result.returncode:
+            sys.exit(f"audiocpp_cli failed:\n{result.stdout[-2000:]}")
+        return {item["id"]: tidy(folder / "raw" / f"{item['id']}.wav", out / f"{item['id']}.wav", kinds[item["id"]] == "effect")
+                for item in items}
+
+
+def make_one(args, row, output):
+    if output.suffix != ".wav" and not shutil.which("ffmpeg"):
+        sys.exit("Saving anything but .wav needs ffmpeg")
+    model = find_model(args, row)
+    item = request(row, args.seed)
+    with tempfile.TemporaryDirectory() as folder:
+        folder = Path(folder)
+        if generate(model, [item], {item["id"]: row["kind"]}, folder)[item["id"]] is None:
+            sys.exit("It came out silent. Try different words, or another --seed.")
+        made = folder / f"{item['id']}.wav"
+        samples, channels, rate = read_wav(made)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        if output.suffix == ".wav":
+            shutil.copyfile(made, output)
+        else:
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(made), "-b:a", "192k", str(output)], check=True)
+    print(f"{output}  {len(samples) / channels / rate:.2f} seconds")
+
+
+def make_takes(args, rows, count):
+    out = args.takes_folder
+    out.mkdir(parents=True, exist_ok=True)
+    batches, kinds = {}, {}
+    for row in rows:
+        for seed in range(args.seed, args.seed + count):
+            if args.again or not (out / f"{row['name']}-{seed}.wav").exists():
+                item = request(row, seed)
+                kinds[item["id"]] = row["kind"]
+                batches.setdefault(find_model(args, row), []).append(item)
+    for model, items in batches.items():
+        print(f"{model.stem}: {len(items)} to make", flush=True)
+        for name, clipped in generate(model, items, kinds, out).items():
+            print(f"  {name}" + (" came out silent" if clipped is None else f"  {clipped} clipped samples" if clipped else ""), flush=True)
+    if not batches:
+        print("Those takes already exist. Use --again to remake them, or a higher --seed for new ones.")
+    build_page(rows, out)
+    print(f"Listen: {(out / 'index.html').resolve()}")
+
+
+def waveform(path):
+    samples, _, _ = read_wav(path)
+    step = max(1, len(samples) // 80)
+    heights = [max(map(abs, samples[i * step:(i + 1) * step]), default=0) / 32767 / 0.7 * 23 for i in range(80)]
+    bars = "".join(f'<rect x="{i + .15}" y="{(24 - h) / 2:.1f}" width=".7" height="{max(h, .6):.1f}"/>'
+                   for i, h in enumerate(heights))
+    return f'<svg viewBox="0 0 80 24" preserveAspectRatio="none" aria-hidden="true">{bars}</svg>'
+
+
+def build_page(rows, out):
+    sections = []
+    for row in rows:
+        takes = [path for path in out.glob(f"{row['name']}-*.wav") if re.fullmatch(re.escape(row["name"]) + r"-\d+", path.stem)]
+        takes.sort(key=lambda path: int(path.stem.rsplit("-", 1)[1]))
+        cards = "".join(
+            f'<div class="take">Take {take.stem.rsplit("-", 1)[1]}{waveform(take)}'
+            f'<audio controls preload="metadata" src="{take.name}" aria-label="{take.stem}"></audio></div>'
+            for take in takes)
+        sections.append(f'<section><h2>{row["name"]}</h2><p>{html.escape(row["prompt"])}</p>'
+                        f'<p>{row["model"].capitalize()} model</p><div class="takes">{cards}</div></section>')
+    (out / "index.html").write_text(PAGE.replace("{sections}", "\n".join(sections)), encoding="utf-8")
+
+
+PAGE = """<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sounds to choose from</title>
+<style>
+body{margin:0;background:#1c100b;color:#ffe9d2;font:1.25rem/1.5 system-ui,sans-serif}
+main{max-width:70rem;margin:auto;padding:2rem 1.25rem 4rem}
+h1{font-size:2.2rem;line-height:1.2;margin:0}
+h2{font-size:1.5rem;margin:2.5rem 0 .25rem}
+p{margin:.25rem 0 .75rem;max-width:60ch}
+.takes{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,20rem),1fr));gap:1rem}
+.take{background:#3a1d10;border:2px solid #a8623a;border-radius:.5rem;padding:.75rem 1rem;font-weight:600}
+svg{display:block;width:100%;height:3.5rem;margin-top:.5rem;fill:currentColor}
+audio{width:100%;margin-top:.75rem;color-scheme:dark}
+audio:focus-visible{outline:4px solid #ffd257;outline-offset:3px}
+</style></head><body><main>
+<h1>Sounds to choose from</h1>
+{sections}
+</main><script>
+const players = [...document.querySelectorAll('audio')];
+players.forEach(a => a.addEventListener('play', () => players.forEach(b => { if (b !== a) b.pause(); })));
+</script></body></html>
+"""
+
+
+def main():
+    args = read_args()
+    if args.what.lower().endswith(".csv"):
+        path = Path(args.what)
+        rows = load_csv(path)
+        if not rows:
+            sys.exit(f"No sounds in {path}")
+        names = [row["name"] for row in rows]
+        if len(set(names)) != len(names):
+            sys.exit("Two rows have the same name, so one would overwrite the other")
+        missing = set(args.only or []) - set(names)
+        if missing:
+            sys.exit(f"Not in {path}: {', '.join(sorted(missing))}")
+        rows = [fill_in(row, path.parent) for row in rows if not args.only or row["name"] in args.only]
+        return make_takes(args, rows, args.takes or 4)
+
+    slug = "-".join(re.findall(r"[a-z0-9]+", args.what.lower())[:4]) or "sound"
+    output = args.output or Path(f"{slug}.wav")
+    if output.suffix not in (".wav", ".mp3", ".m4a"):
+        sys.exit("The output has to end in .wav, .mp3 or .m4a")
+    new = {"name": re.sub(r"[^A-Za-z0-9_-]+", "-", output.stem), "kind": "music" if args.music else "effect",
+           "seconds": f"{args.seconds:g}" if args.seconds else "", "model": args.model or "",
+           "from": os.path.relpath(args.source, output.parent) if args.source else "",
+           "change": f"{args.change:g}" if args.change else "", "prompt": args.what}
+    row = fill_in(dict(new), output.parent)
+    if args.takes and args.takes > 1:
+        return make_takes(args, [row], args.takes)
+    load_csv(output.parent / "sounds.csv")  # stops here if there's a different sort of sounds.csv in the way
+    make_one(args, row, output)
+    remember(output.parent / "sounds.csv", new)
+
+
+if __name__ == "__main__":
+    main()

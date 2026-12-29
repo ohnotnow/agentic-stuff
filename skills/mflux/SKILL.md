@@ -44,6 +44,9 @@ exec "$@"
 Without `export` the settings never reach mflux, and it quietly fills the
 internal disk.
 
+Use an SSD if there is one. The model loads several times faster from it than from
+a portable hard disk, which matters most when making pictures one at a time.
+
 If the wrapper is there:
 
 ```
@@ -84,8 +87,9 @@ mflux-usb mflux-generate-flux2 --model flux2-klein-4b -q 6 --steps 4 \
   --width 512 --height 512 --seed 7 --output out.png --prompt "..."
 ```
 
-This took 81 seconds (2026-12-25). Nearly all of it is reading the model from the
-drive, so a second picture costs another 81 seconds. For two or more, use the
+This took 13 to 16 seconds with the model on a USB SSD (2026-12-29), and 81 seconds
+from a USB hard disk. Most of it is loading, which happens again for every picture.
+For two or more, use the
 script below.
 
 ## More than one picture
@@ -106,7 +110,7 @@ that exist are skipped, so stopping and restarting is safe. To redraw one, use
 
 What to expect:
 
-- **Loading:** 80 to 110 seconds from the USB drive.
+- **Loading:** about 11 seconds from a USB SSD, or 80 to 110 from a USB hard disk.
 - **Drawing:** about 4.3 seconds a picture. 1,059 took about 70 minutes.
 - **Memory:** 7.5 GB at most.
 - For a long run, start it in the background, read its output file for
@@ -117,7 +121,7 @@ What to expect:
 
 **Call `mx.eval(model.parameters())` straight after loading.** MLX loads
 lazily. Without that line the script says "loaded in 1.5s" and then reads the
-weights from the drive again for every picture. It took 51 seconds a picture
+weights from the drive again for every picture. From the hard disk, it took 51 seconds a picture
 without the line and 4.3 with it. The sign is a first step of about 48 seconds
 followed by three quick ones, with the drive reading steadily at 70 MB/s in
 `iostat`.
